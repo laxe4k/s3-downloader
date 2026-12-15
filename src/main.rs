@@ -25,6 +25,128 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(83, 172, 106);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(136, 144, 158);
 
 const DEFAULT_URL: &str = "";
+
+#[cfg(windows)]
+mod native_menu {
+    use std::{ffi::c_void, sync::atomic::{AtomicBool, AtomicU32, Ordering}};
+
+    type Handle = *mut c_void;
+    type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
+    const MF_STRING: u32 = 0;
+    const MF_POPUP: u32 = 0x0010;
+    const WM_COMMAND: u32 = 0x0111;
+    const MENU_FR: u32 = 1001;
+    const MENU_EN: u32 = 1002;
+    const MENU_CLEAR: u32 = 2001;
+    const MENU_QUIT: u32 = 3001;
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static ACTION: AtomicU32 = AtomicU32::new(0);
+    static LANGUAGE: AtomicU32 = AtomicU32::new(0);
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> Handle;
+        fn CreateMenu() -> Handle;
+        fn CreatePopupMenu() -> Handle;
+        fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+        fn SetMenu(window: Handle, menu: Handle) -> i32;
+        fn DrawMenuBar(window: Handle) -> i32;
+        fn DefSubclassProc(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(window: Handle, callback: Option<SubclassProc>, id: usize, data: usize) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: Handle, attribute: u32, value: *const c_void, size: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    }
+
+    unsafe fn set_dark_menu_mode() {
+        // uxtheme exports these by ordinal on Windows 10 1809+.
+        let module_name: Vec<u16> = "uxtheme.dll".encode_utf16().chain(Some(0)).collect();
+        let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+        if module.is_null() { return; }
+        let preferred_mode = unsafe { GetProcAddress(module, 135usize as *const u8) };
+        if !preferred_mode.is_null() {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(preferred_mode) };
+            unsafe { set_mode(2); } // ForceDark
+        }
+    }
+
+    unsafe fn flush_menu_themes() {
+        let module_name: Vec<u16> = "uxtheme.dll".encode_utf16().chain(Some(0)).collect();
+        let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+        if module.is_null() { return; }
+        let flush_themes = unsafe { GetProcAddress(module, 136usize as *const u8) };
+        if !flush_themes.is_null() {
+            let flush: unsafe extern "system" fn() = unsafe { std::mem::transmute(flush_themes) };
+            unsafe { flush(); }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
+
+    unsafe fn add(menu: Handle, flags: u32, id: usize, text: &str) {
+        let text = wide(text);
+        unsafe { AppendMenuW(menu, flags, id, text.as_ptr()); }
+    }
+    unsafe extern "system" fn menu_proc(window: Handle, message: u32, wparam: usize, lparam: isize, _id: usize, _data: usize) -> isize {
+        if message == WM_COMMAND {
+            match (wparam & 0xffff) as u32 {
+                MENU_FR => { LANGUAGE.store(0, Ordering::Relaxed); return 0; }
+                MENU_EN => { LANGUAGE.store(1, Ordering::Relaxed); return 0; }
+                MENU_CLEAR | MENU_QUIT => { ACTION.store((wparam & 0xffff) as u32, Ordering::Relaxed); return 0; }
+                _ => {}
+            }
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+
+    pub fn install() {
+        if INSTALLED.load(Ordering::Relaxed) { return; }
+        unsafe {
+            set_dark_menu_mode();
+            let window = GetActiveWindow();
+            if window.is_null() { return; }
+            let dark_mode: i32 = 1;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE (20); Windows versions that do not
+            // support it simply keep their system-defined menu appearance.
+            DwmSetWindowAttribute(window, 20, &dark_mode as *const _ as *const c_void, std::mem::size_of_val(&dark_mode) as u32);
+            let root = CreateMenu();
+            let file = CreatePopupMenu();
+            let edit = CreatePopupMenu();
+            let view = CreatePopupMenu();
+            let help = CreatePopupMenu();
+            if [root, file, edit, view, help].iter().any(|h| h.is_null()) { return; }
+            add(file, MF_STRING, MENU_QUIT as usize, "Quitter");
+            add(edit, MF_STRING, MENU_CLEAR as usize, "Effacer le journal");
+            add(view, MF_STRING, MENU_FR as usize, "Français");
+            add(view, MF_STRING, MENU_EN as usize, "English");
+            add(help, MF_STRING, 0, "S3 Downloader");
+            add(root, MF_POPUP, file as usize, "Fichier");
+            add(root, MF_POPUP, edit as usize, "Modifier");
+            add(root, MF_POPUP, view as usize, "Affichage");
+            add(root, MF_POPUP, help as usize, "Aide");
+            if SetMenu(window, root) == 0 { return; }
+            flush_menu_themes();
+            if SetWindowSubclass(window, Some(menu_proc), 1, 0) == 0 { return; }
+            DrawMenuBar(window);
+            INSTALLED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn selected_english() -> bool { LANGUAGE.load(Ordering::Relaxed) == 1 }
+    pub fn take_action() -> u32 { ACTION.swap(0, Ordering::Relaxed) }
+    pub const CLEAR: u32 = MENU_CLEAR;
+    pub const QUIT: u32 = MENU_QUIT;
+}
+
 enum Event {
     Log(String),
     ValidationFinished { valid: bool, message: String },
@@ -48,6 +170,7 @@ struct App {
     current: usize,
     summary: Option<String>,
     logo: Option<egui::TextureHandle>,
+    english: bool,
 }
 
 impl Default for App {
@@ -67,6 +190,7 @@ impl Default for App {
             current: 0,
             summary: None,
             logo: None,
+            english: false,
         }
     }
 }
@@ -139,7 +263,11 @@ impl App {
                     Event::Log(line) => self.logs.push(line),
                     Event::ValidationFinished { valid, message } => {
                         self.checking = false;
-                        self.logs.push(format!("{} {message}", if valid { "[OK]" } else { "[ERREUR]" }));
+                        let message = if self.english {
+                            if valid { "The bucket responds correctly and returns a valid S3 listing.".to_owned() }
+                            else { format!("Bucket validation failed: {message}") }
+                        } else { message };
+                        self.logs.push(format!("{} {message}", if valid { "[OK]" } else if self.english { "[ERROR]" } else { "[ERREUR]" }));
                         done = true;
                     }
                     Event::Found(total) => self.total = total,
@@ -148,7 +276,9 @@ impl App {
                         self.total = total;
                     }
                     Event::Finished { downloaded, skipped, failed, cancelled } => {
-                        self.summary = Some(if cancelled {
+                        self.summary = Some(if self.english {
+                            format!("{} · Downloaded: {downloaded} · Already up to date: {skipped} · Errors: {failed}", if cancelled { "Download stopped" } else { "Download complete" })
+                        } else if cancelled {
                             format!("Téléchargement interrompu · Fichiers téléchargés : {downloaded} · Déjà à jour : {skipped} · Erreurs : {failed}")
                         } else {
                             format!("Téléchargement terminé · Fichiers téléchargés : {downloaded} · Déjà à jour : {skipped} · Erreurs : {failed}")
@@ -168,6 +298,16 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            native_menu::install();
+            self.english = native_menu::selected_english();
+            match native_menu::take_action() {
+                native_menu::CLEAR => self.logs.clear(),
+                native_menu::QUIT => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                _ => {}
+            }
+        }
         self.receive_events();
         if self.running { ctx.request_repaint_after(Duration::from_millis(150)); }
         let mut style = (*ctx.style()).clone();
@@ -202,6 +342,7 @@ impl eframe::App for App {
         let text = egui::Color32::from_rgb(226, 232, 240);
         let card = SIDE;
         let blue = ACCENT;
+        let en = self.english;
         if self.logo.is_none() {
             if let Ok(image) = image::load_from_memory(LOGO_WHITE) {
                 let rgba = image.to_rgba8();
@@ -226,9 +367,9 @@ impl eframe::App for App {
                     if let Some(logo) = &self.logo { ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(48.0, 48.0))); }
                     ui.add_space(16.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Téléchargement des fichiers").size(20.0).strong().color(text));
+                        ui.label(egui::RichText::new(if en { "File downloads" } else { "Téléchargement des fichiers" }).size(20.0).strong().color(text));
                         ui.add_space(3.0);
-                        ui.label(egui::RichText::new("Télécharger des fichiers d'un bucket S3").color(muted));
+                        ui.label(egui::RichText::new(if en { "Download files from an S3 bucket" } else { "Télécharger des fichiers d’un bucket S3" }).color(muted));
                     });
                 });
               });
@@ -241,8 +382,8 @@ impl eframe::App for App {
                     ui.set_min_width(config_inner_width);
                     ui.set_max_width(config_inner_width);
                     ui.set_min_height((panel_height - 36.0).max(0.0));
-                    ui.label(egui::RichText::new("Source").size(16.0).strong().color(text));
-                    ui.label(egui::RichText::new("Adresse du bucket à télécharger").small().color(muted));
+                    ui.label(egui::RichText::new(if en { "Source" } else { "Source" }).size(16.0).strong().color(text));
+                    ui.label(egui::RichText::new(if en { "Bucket URL to download from" } else { "Adresse du bucket à télécharger" }).small().color(muted));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         // Largeur extérieure du cadre ; retrancher ses 20 px de marge,
@@ -265,14 +406,14 @@ impl eframe::App for App {
                                 );
                             });
                         ui.add_space(6.0);
-                        let check_label = if self.checking { "Test…" } else { "Vérifier" };
+                        let check_label = if self.checking { if en { "Checking…" } else { "Test…" } } else if en { "Verify" } else { "Vérifier" };
                         if ui.add_enabled(!self.running && !self.checking, egui::Button::new(check_label).min_size(egui::vec2(84.0, 36.0))).clicked() {
                             self.validate_source();
                         }
                     });
                     ui.add_space(16.0);
-                    ui.label(egui::RichText::new("Destination").size(16.0).strong().color(text));
-                    ui.label(egui::RichText::new("Emplacement local des fichiers").small().color(muted));
+                    ui.label(egui::RichText::new(if en { "Destination" } else { "Destination" }).size(16.0).strong().color(text));
+                    ui.label(egui::RichText::new(if en { "Local folder for downloaded files" } else { "Emplacement local des fichiers" }).small().color(muted));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let path_text = self.destination.to_string_lossy().to_string();
@@ -293,29 +434,30 @@ impl eframe::App for App {
                                 ).truncate()).on_hover_text(&path_text);
                             });
                         ui.add_space(6.0);
-                        if ui.add_enabled(!self.running, egui::Button::new("Parcourir…").min_size(egui::vec2(94.0, 34.0))).clicked() {
+                        if ui.add_enabled(!self.running, egui::Button::new(if en { "Browse…" } else { "Parcourir…" }).min_size(egui::vec2(94.0, 34.0))).clicked() {
                             if let Some(path) = rfd::FileDialog::new().set_directory(&self.destination).pick_folder() { self.destination = path; }
                         }
                     });
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Exclus").size(16.0).strong().color(text));
+                        ui.label(egui::RichText::new(if en { "Excluded folders" } else { "Exclus" }).size(16.0).strong().color(text));
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new(format!("{} dossiers", self.exclusions.lines().filter(|s| !s.trim().is_empty()).count())).small().color(muted));
+                        let count = self.exclusions.lines().filter(|s| !s.trim().is_empty()).count();
+                        ui.label(egui::RichText::new(if en { format!("{count} folders") } else { format!("{count} dossiers") }).small().color(muted));
                     });
-                    ui.label(egui::RichText::new("Un chemin par ligne, relatif au bucket.").small().color(muted));
+                    ui.label(egui::RichText::new(if en { "One path per line, relative to the bucket." } else { "Un chemin par ligne, relatif au bucket." }).small().color(muted));
                     ui.add_space(8.0);
                     ui.add_enabled(!self.running, egui::TextEdit::multiline(&mut self.exclusions).font(egui::TextStyle::Monospace).desired_width(config_inner_width).desired_rows(5).hint_text("exemple/dossier/"));
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new("Extensions (facultatif)").size(14.0).strong().color(text));
-                    ui.label(egui::RichText::new("Laisser vide pour télécharger tous les fichiers.").small().color(muted));
+                    ui.label(egui::RichText::new(if en { "File extensions (optional)" } else { "Extensions (facultatif)" }).size(14.0).strong().color(text));
+                    ui.label(egui::RichText::new(if en { "Leave empty to download all files." } else { "Laisser vide pour télécharger tous les fichiers." }).small().color(muted));
                     ui.add_space(6.0);
                     ui.add_enabled(!self.running, egui::TextEdit::singleline(&mut self.extensions)
                         .desired_width(config_inner_width)
                         .hint_text(".png, .jpg, .pdf"));
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Téléchargements simultanés").small().color(muted));
+                        ui.label(egui::RichText::new(if en { "Simultaneous downloads" } else { "Téléchargements simultanés" }).small().color(muted));
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.parallelism.to_string()).small().strong().color(ACCENT));
                     });
@@ -324,9 +466,9 @@ impl eframe::App for App {
                     });
                     ui.add_space(12.0);
                     let button = if self.running {
-                        egui::Button::new("Arrêter le téléchargement").fill(egui::Color32::from_rgb(185, 28, 28)).min_size(egui::vec2(config_inner_width, 42.0))
+                        egui::Button::new(if en { "Stop download" } else { "Arrêter le téléchargement" }).fill(egui::Color32::from_rgb(185, 28, 28)).min_size(egui::vec2(config_inner_width, 42.0))
                     } else {
-                        egui::Button::new(egui::RichText::new("Télécharger les fichiers").strong().color(BG)).fill(ACCENT).min_size(egui::vec2(config_inner_width, 42.0))
+                        egui::Button::new(egui::RichText::new(if en { "Download files" } else { "Télécharger les fichiers" }).strong().color(BG)).fill(ACCENT).min_size(egui::vec2(config_inner_width, 42.0))
                     };
                     if ui.add(button).clicked() {
                         if self.running { if let Some(flag) = &self.cancel { flag.store(true, Ordering::Relaxed); } }
@@ -338,7 +480,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("{:.0} %", ratio * 100.0)).strong().color(ACCENT));
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new("Progression").small().color(muted));
+                            ui.label(egui::RichText::new(if en { "Progress" } else { "Progression" }).small().color(muted));
                         });
                         let (bar_rect, _) = ui.allocate_exact_size(
                             egui::vec2(config_inner_width, 12.0),
@@ -356,7 +498,7 @@ impl eframe::App for App {
                             );
                             ui.painter().rect_filled(fill_rect, radius, ACCENT);
                         }
-                        ui.label(egui::RichText::new(format!("{} sur {} fichiers", self.current, self.total)).small().color(muted));
+                        ui.label(egui::RichText::new(if en { format!("{} of {} files", self.current, self.total) } else { format!("{} sur {} fichiers", self.current, self.total) }).small().color(muted));
                     }
                     if let Some(summary) = &self.summary {
                         ui.add_space(6.0);
@@ -369,8 +511,8 @@ impl eframe::App for App {
                     ui.set_min_height((panel_height - 32.0).max(0.0));
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Journal").size(17.0).strong().color(text));
-                            ui.label(egui::RichText::new(if self.running { "Activité en temps réel" } else { "Activité récente" }).small().color(muted));
+                            ui.label(egui::RichText::new(if en { "Activity log" } else { "Journal" }).size(17.0).strong().color(text));
+                            ui.label(egui::RichText::new(if en { if self.running { "Live activity" } else { "Recent activity" } } else if self.running { "Activité en temps réel" } else { "Activité récente" }).small().color(muted));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(format!("{}", self.logs.len())).small().color(blue));
@@ -382,8 +524,8 @@ impl eframe::App for App {
                         if self.logs.is_empty() {
                             ui.add_space((ui.available_height() * 0.4).max(32.0));
                             ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("En attente du démarrage").size(15.0).strong().color(text));
-                                ui.label(egui::RichText::new("Les étapes du téléchargement apparaîtront ici.").small().color(muted));
+                                ui.label(egui::RichText::new(if en { "Waiting to start" } else { "En attente du démarrage" }).size(15.0).strong().color(text));
+                                ui.label(egui::RichText::new(if en { "Download activity will appear here." } else { "Les étapes du téléchargement apparaîtront ici." }).small().color(muted));
                             });
                         }
                         for line in &self.logs {
