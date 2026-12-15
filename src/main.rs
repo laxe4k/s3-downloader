@@ -46,6 +46,7 @@ mod native_menu {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetActiveWindow() -> Handle;
+        fn GetUserDefaultUILanguage() -> u16;
         fn CreateMenu() -> Handle;
         fn CreatePopupMenu() -> Handle;
         fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
@@ -92,6 +93,11 @@ mod native_menu {
 
     fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
 
+    pub fn default_english() -> bool {
+        let language_id = unsafe { GetUserDefaultUILanguage() };
+        (language_id & 0x03ff) != 0x000c
+    }
+
     unsafe fn add(menu: Handle, flags: u32, id: usize, text: &str) {
         let text = wide(text);
         unsafe { AppendMenuW(menu, flags, id, text.as_ptr()); }
@@ -110,6 +116,9 @@ mod native_menu {
 
     pub fn install() {
         if INSTALLED.load(Ordering::Relaxed) { return; }
+        // Keep the initial menu selection in sync with the OS language before
+        // the app reads it back into its UI state.
+        LANGUAGE.store(default_english() as u32, Ordering::Relaxed);
         unsafe {
             set_dark_menu_mode();
             let window = GetActiveWindow();
@@ -181,7 +190,7 @@ impl Default for App {
             exclusions: String::new(),
             extensions: String::new(),
             parallelism: 8,
-            logs: vec!["Prêt à télécharger les fichiers.".into()],
+            logs: Vec::new(),
             receiver: None,
             cancel: None,
             running: false,
@@ -190,7 +199,12 @@ impl Default for App {
             current: 0,
             summary: None,
             logo: None,
-            english: false,
+            english: {
+                #[cfg(windows)]
+                { native_menu::default_english() }
+                #[cfg(not(windows))]
+                { false }
+            },
         }
     }
 }
