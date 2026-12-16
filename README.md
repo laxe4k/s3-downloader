@@ -1,49 +1,147 @@
 # S3 Downloader
 
-A desktop application for downloading files from public S3-compatible buckets. Configure a bucket URL, choose a local destination, and synchronize its files with a few clicks.
+A lightweight desktop application built with Rust for downloading and synchronizing files from publicly accessible S3-compatible storage buckets.
+
+Simply provide a bucket URL, select a local destination, configure your download preferences, and let S3 Downloader handle the rest.
 
 ## Features
 
-- Check whether a bucket URL returns a valid S3 listing.
-- Download all files, or optionally filter by file extension.
-- Exclude selected bucket paths.
-- Choose the number of simultaneous downloads (1–32).
-- View live progress and a color-coded activity log.
-- Cancel a download while it is running.
-- Skip unchanged files between runs using ETag, size, and modification time metadata. A local index is stored as `.s3-image-downloader-index.tsv` in the destination folder.
-- Retry temporary network and server errors up to four times.
+- **Bucket Validation** — Verify bucket URLs and check whether object listings are publicly accessible.
+- **Bulk Downloads** — Download all available objects from a bucket in a single operation.
+- **File Filtering** — Download only specific file types using extension-based filters.
+- **Path Exclusions** — Exclude specific directories or object prefixes from downloads.
+- **Concurrent Downloads** — Configure up to 32 simultaneous downloads to optimize transfer performance.
+- **Real-Time Monitoring** — Track download progress and view a color-coded activity log.
+- **Download Cancellation** — Stop an ongoing download operation at any time.
+- **Incremental Synchronization** — Automatically skip unchanged files using ETag, file size, and modification timestamps.
+- **Automatic Retries** — Retry temporary network and server errors up to four times.
+- **Local Indexing** — Maintain a local metadata index to avoid unnecessary downloads between sessions.
 
 ## Requirements
 
-- Rust and Cargo (stable).
-- A publicly readable S3-compatible bucket with object listing enabled.
+- Rust and Cargo (stable toolchain).
+- Access to a publicly readable S3-compatible bucket.
+- Object listing and read permissions enabled on the target bucket.
 
-## Run
+No AWS credentials or account configuration are required for publicly accessible buckets.
+
+## Getting Started
+
+### Run from source
+
+Clone the repository:
+
+```powershell
+git clone https://github.com/laxe4k/s3-downloader.git
+cd s3-downloader
+```
+
+Run the application:
 
 ```powershell
 cargo run
 ```
 
-Build an optimized executable:
+### Build a release executable
 
 ```powershell
 cargo build --release
 ```
 
-The executable is written to `target/release/` (`target/debug/` for the default development build).
+The optimized executable will be generated in:
 
-## Use
+```text
+target/release/
+```
 
-1. Enter the bucket's base URL, then select **Verify** to check its listing.
-2. Choose a local destination folder.
-3. Optionally enter excluded bucket paths, one per line.
-4. Optionally enter extensions separated by commas, such as `.png, .jpg, .pdf`. Leave the field empty to download every file.
-5. Set the desired parallel download count and start the download.
+For development builds, the executable is located in:
 
-Excluded paths are relative to the bucket. For example, `private/` excludes objects whose keys begin with that prefix.
+```text
+target/debug/
+```
 
-## Notes
+## Usage
 
-- The application downloads objects that the bucket permits it to list and read. It does not configure credentials or upload files.
-- Folder marker keys ending in `/` are ignored; folders are created as needed for downloaded files.
-- Files already present are skipped when the saved metadata matches. If no matching index entry exists, the local file's MD5 is compared with the bucket ETag before downloading again.
+1. **Enter a Bucket URL** — Provide the base URL of the public S3-compatible bucket.
+2. **Verify Access** — Click `Verify` to check whether the bucket exposes a valid object listing.
+3. **Select Destination** — Choose the local directory where downloaded files will be stored.
+4. **Configure Exclusions** — Optionally specify bucket paths to exclude, one per line.
+5. **Filter File Types** — Optionally enter file extensions separated by commas.
+6. **Set Download Concurrency** — Choose the number of simultaneous downloads (1–32).
+7. **Start Downloading** — Launch the operation and monitor its progress in real time.
+
+### File Filtering
+
+Specify the extensions you want to download:
+
+```text
+.png, .jpg, .jpeg, .pdf
+```
+
+Leave the field empty to download all available files.
+
+### Path Exclusions
+
+Excluded paths are interpreted as prefixes relative to the bucket.
+
+For example:
+
+```text
+private/
+temporary/
+internal/backups/
+```
+
+Objects whose keys start with one of these prefixes will be excluded from the download.
+
+## Incremental Synchronization
+
+S3 Downloader maintains a local metadata index in the destination directory:
+
+```text
+.s3-image-downloader-index.tsv
+```
+
+This index stores information about previously downloaded objects and allows the application to identify files that have not changed.
+
+Before downloading an object again, the application compares available metadata:
+
+- **ETag** — Object identifier provided by the storage service.
+- **File Size** — Object size in bytes.
+- **Last Modified** — Object modification timestamp.
+
+If no matching index entry exists, the application can compare the local file's MD5 checksum with the bucket ETag before deciding whether another download is necessary.
+
+This reduces unnecessary transfers and makes repeated synchronization more efficient.
+
+## Error Handling
+
+Temporary network and server errors are automatically retried up to four times.
+
+Folder marker objects ending in `/` are ignored, and local directories are created automatically when needed.
+
+Files are downloaded only when the bucket allows the application to list and read them.
+
+## Technical Details
+
+- **Language:** Rust
+- **Build System:** Cargo
+- **Storage Protocol:** S3-compatible object storage
+- **Metadata:** ETag, file size and modification timestamps
+- **Local Index:** TSV
+
+## Legal Notice
+
+S3 Downloader is intended for retrieving files from publicly accessible S3-compatible storage buckets.
+
+Users are responsible for ensuring that they have the necessary rights and permissions to access, download, reproduce and use the files they retrieve.
+
+Public accessibility does not necessarily mean that files are free of copyright, licensing or other intellectual property restrictions.
+
+S3 Downloader does not bypass authentication, access controls or security restrictions. It only retrieves objects that the target storage service explicitly permits the application to list and read.
+
+The developer is not responsible for unauthorized use of the application or for files downloaded by its users.
+
+## License
+
+See [LICENSE](LICENSE) for licensing information.
